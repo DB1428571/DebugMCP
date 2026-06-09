@@ -1,9 +1,9 @@
 {
-  "name": "debugmcpextension",
-  "displayName": "DebugMCP",
-  "description": "Let AI agents debug your code inside VS Code — breakpoints, step-through execution, variable inspection, and expression evaluation. Automatically exposes itself as an MCP (Model Context Protocol) server for seamless integration with AI assistants.",
-  "version": "1.1.0",
-  "publisher": "ozzafar",
+  "name": "debugmcpextension-pdb2pdb",
+  "displayName": "DebugMCP (PDB2PDB local build)",
+  "description": "DebugMCP fork that converts Windows PDBs to Portable PDBs on demand before attaching vsdbg, enabling breakpoints in projects whose build pipeline emits legacy PDBs (e.g. QuickBuild/XAP). Includes Pdb2Pdb.exe bundled.",
+  "version": "1.2.2",
+  "publisher": "xap-local",
   "author": {
     "name": "Oz Zafar",
     "email": "ozzafar@gmail.com"

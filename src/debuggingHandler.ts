@@ -52,7 +52,15 @@ export class DebuggingHandler implements IDebuggingHandler {
     }): Promise<string> {
         const { fileFullPath, workingDirectory, testName, configurationName } = args;
         
-        try {            
+        try {
+            // Detect MSBuild-based MSTest projects for C# test files
+            const language = this.configManager.detectLanguageFromFilePath(fileFullPath);
+            if (language === 'coreclr' && testName && !configurationName) {
+                if (this.configManager.isMSBuildTestProject(fileFullPath)) {
+                    return await this.handleMSTestDebugging(fileFullPath, workingDirectory, testName);
+                }
+            }
+
             let selectedConfigName = configurationName ?? await this.configManager.promptForConfiguration(workingDirectory);
             
             // Get debug configuration from launch.json or create default
@@ -414,6 +422,63 @@ export class DebuggingHandler implements IDebuggingHandler {
         } catch (error) {
             throw new Error(`Error evaluating expression: ${error}`);
         }
+    }
+
+    /**
+     * Handle debugging for MSBuild-based MSTest projects.
+     * Launches vstest.console.exe with VSTEST_HOST_DEBUG=1, automatically handles
+     * the two-testhost process lifecycle (discovery + execution), and attaches the
+     * managed debugger to the execution testhost so breakpoints bind correctly.
+     */
+    private async handleMSTestDebugging(
+        fileFullPath: string,
+        workingDirectory: string,
+        testName: string
+    ): Promise<string> {
+        // 1. Find vstest.console.exe
+        const vstestPath = this.configManager.findVSTestConsole();
+        if (!vstestPath) {
+            throw new Error(
+                'Could not find vstest.console.exe. Please install Visual Studio 2022 ' +
+                'or ensure it is on your PATH.'
+            );
+        }
+
+        // 2. Find the compiled test DLL
+        const testDll = this.configManager.findTestDll(fileFullPath);
+        if (!testDll) {
+            throw new Error(
+                `Could not find a compiled test DLL for ${fileFullPath}. ` +
+                'Build the test project first with MSBuild.'
+            );
+        }
+
+        logger.info(`[MSTest] vstest: ${vstestPath}`);
+        logger.info(`[MSTest] testDll: ${testDll}`);
+        logger.info(`[MSTest] testName: ${testName}`);
+
+        // 3. Launch vstest and attach
+        const attached = await this.executor.launchVSTestAndAttach(
+            vstestPath,
+            testDll,
+            testName,
+            workingDirectory,
+            this.timeoutInSeconds
+        );
+
+        if (!attached) {
+            throw new Error('[MSTest] Failed to attach debugger to test process.');
+        }
+
+        // 4. Wait for debug session to become active
+        const sessionActive = await this.waitForActiveDebugSession();
+        if (!sessionActive) {
+            throw new Error('[MSTest] Debug session attached but failed to become active.');
+        }
+
+        const currentState = await this.executor.getCurrentDebugState(this.numNextLines);
+        return `Debug session started successfully for MSTest: ${testName} (DLL: ${testDll}). ` +
+            `Current state: ${currentState.toString()}`;
     }
 
     /**

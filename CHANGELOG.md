@@ -4,6 +4,19 @@ All notable changes to DebugMCP will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/), and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.2.1] - PDB2PDB local fork
+
+### Added
+- On-the-fly conversion of Windows PDBs to Portable PDBs before attaching `vsdbg` for MSTest sessions.
+  - New private methods `ensurePortablePdbs` and `resolvePdb2PdbExe` in `DebuggingExecutor`.
+  - Per-bin shadow folder under `%TEMP%/debugmcp-portable-pdbs/<sha1(binDir)[:16]>/`, prepended to `symbolOptions.searchPaths`.
+  - Cached by `<size>|<mtime>` stamp files; subsequent attaches are pure cache hits.
+- Bundled `Pdb2Pdb.exe` (Microsoft.DiaSymReader.Pdb2Pdb 1.1.0-beta2-19528-01) plus dependent DLLs in `bin/`.
+- Override path via `DEBUGMCP_PDB2PDB_PATH` environment variable.
+
+### Why a fork
+QuickBuild and other Windows-centric build pipelines emit legacy Windows PDBs (MSF/DIA) which `vsdbg` rejects. This fork lets a developer set breakpoints in plugins, helpers, and tests without modifying the target repository's build configuration.
+
 ## [1.0.8] - 2025-03-14
 
 ### Added

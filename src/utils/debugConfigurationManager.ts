@@ -17,6 +17,9 @@ export interface IDebugConfigurationManager {
     ): Promise<vscode.DebugConfiguration>;
     promptForConfiguration(workingDirectory: string): Promise<string | undefined>;
     detectLanguageFromFilePath(fileFullPath: string): string;
+    isMSBuildTestProject(fileFullPath: string): boolean;
+    findVSTestConsole(): string | null;
+    findTestDll(testSourcePath: string): string | null;
 }
 
 /**
@@ -448,5 +451,175 @@ export class DebugConfigurationManager implements IDebugConfigurationManager {
      */
     public static getAutoLaunchConfigName(): string {
         return DebugConfigurationManager.AUTO_LAUNCH_CONFIG;
+    }
+
+    /**
+     * Detect if a C# test file belongs to an MSBuild-based project (not dotnet CLI).
+     * Heuristics: presence of .sln files in ancestor dirs, objd/ output folders,
+     * or absence of a runnable dotnet project.
+     */
+    public isMSBuildTestProject(fileFullPath: string): boolean {
+        // Walk up from the test file looking for MSBuild indicators
+        let dir = path.dirname(fileFullPath);
+        for (let i = 0; i < 10; i++) {
+            // objd/ is the 3SQuery MSBuild output convention (Debug x64)
+            if (fs.existsSync(path.join(dir, 'objd'))) {
+                return true;
+            }
+            // A .sln file without a top-level global.json "dotnet" sdk hint
+            const slnFiles = fs.readdirSync(dir).filter(f => f.endsWith('.sln'));
+            if (slnFiles.length > 0 && fs.existsSync(path.join(dir, 'objd'))) {
+                return true;
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir) { break; }
+            dir = parent;
+        }
+        return false;
+    }
+
+    /**
+     * Find vstest.console.exe using vswhere or well-known paths.
+     */
+    public findVSTestConsole(): string | null {
+        // Try vswhere first
+        const vswherePath = path.join(
+            process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+            'Microsoft Visual Studio', 'Installer', 'vswhere.exe'
+        );
+        if (fs.existsSync(vswherePath)) {
+            try {
+                const { execSync } = require('child_process');
+                const vsPath = execSync(
+                    `"${vswherePath}" -latest -products * -property installationPath`,
+                    { encoding: 'utf8', timeout: 5000 }
+                ).trim();
+                if (vsPath) {
+                    const candidate = path.join(vsPath, 'Common7', 'IDE', 'CommonExtensions',
+                        'Microsoft', 'TestWindow', 'vstest.console.exe');
+                    if (fs.existsSync(candidate)) { return candidate; }
+                }
+            } catch { /* fallthrough */ }
+        }
+
+        // Fallback to well-known paths
+        const editions = ['Enterprise', 'Professional', 'Community'];
+        for (const edition of editions) {
+            const candidate = `C:\\Program Files\\Microsoft Visual Studio\\2022\\${edition}\\Common7\\IDE\\CommonExtensions\\Microsoft\\TestWindow\\vstest.console.exe`;
+            if (fs.existsSync(candidate)) { return candidate; }
+        }
+        return null;
+    }
+
+    /**
+     * Given a test source file, find the compiled test DLL.
+     * Searches objd/ and bin/ output directories.
+     */
+    public findTestDll(testSourcePath: string): string | null {
+        // Walk up to find the test project directory (contains .csproj)
+        let dir = path.dirname(testSourcePath);
+        let projectDir: string | null = null;
+        let csprojPath: string | null = null;
+        for (let i = 0; i < 10; i++) {
+            const csprojFiles = fs.readdirSync(dir).filter(f => f.endsWith('.csproj'));
+            if (csprojFiles.length > 0) {
+                projectDir = dir;
+                csprojPath = path.join(dir, csprojFiles[0]);
+                break;
+            }
+            const parent = path.dirname(dir);
+            if (parent === dir) { break; }
+            dir = parent;
+        }
+        if (!projectDir) { return null; }
+
+        // Determine the assembly name. Prefer <AssemblyName> from the csproj
+        // (e.g., SubstrateSearch.CalendarAnswer.WorkflowTest), otherwise fall
+        // back to the project file name. This is essential for repos like
+        // 3SQuery where the project folder is "WorkflowTests" but the actual
+        // assembly is "...WorkflowTest" (singular) — a plain ".Tests.dll"
+        // suffix would miss it entirely.
+        let assemblyName: string | null = null;
+        if (csprojPath) {
+            try {
+                const csprojContent = fs.readFileSync(csprojPath, 'utf8');
+                const m = csprojContent.match(/<AssemblyName>([^<]+)<\/AssemblyName>/i);
+                if (m && m[1]) { assemblyName = m[1].trim(); }
+            } catch { /* ignore */ }
+            if (!assemblyName) {
+                assemblyName = path.basename(csprojPath, '.csproj');
+            }
+        }
+
+        // Search for test DLLs in output directories
+        const searchDirs = [
+            path.join(projectDir, 'objd', 'amd64'),
+            path.join(projectDir, 'objd'),
+            path.join(projectDir, 'bin', 'Debug'),
+            path.join(projectDir, 'bin'),
+        ];
+
+        // First pass: look for the exact assembly name DLL.
+        if (assemblyName) {
+            const targetDll = `${assemblyName}.dll`.toLowerCase();
+            for (const searchDir of searchDirs) {
+                if (!fs.existsSync(searchDir)) { continue; }
+                const dlls = this.findDllsRecursive(searchDir, '.dll')
+                    .filter(d => path.basename(d).toLowerCase() === targetDll);
+                if (dlls.length > 0) {
+                    const withTesthost = dlls.filter(d =>
+                        fs.existsSync(path.join(path.dirname(d), 'testhost.exe')) ||
+                        fs.existsSync(path.join(path.dirname(d), 'testhost.dll'))
+                    );
+                    if (withTesthost.length > 0) {
+                        withTesthost.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+                        return withTesthost[0];
+                    }
+                    dlls.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+                    return dlls[0];
+                }
+            }
+        }
+
+        // Fallback: legacy heuristic — any *.Tests.dll under output dirs.
+        for (const searchDir of searchDirs) {
+            if (!fs.existsSync(searchDir)) { continue; }
+            const dlls = this.findDllsRecursive(searchDir, '.Tests.dll');
+            if (dlls.length > 0) {
+                // Prefer a DLL whose directory also contains testhost.exe
+                const withTesthost = dlls.filter(d => 
+                    fs.existsSync(path.join(path.dirname(d), 'testhost.exe')) ||
+                    fs.existsSync(path.join(path.dirname(d), 'testhost.dll'))
+                );
+                if (withTesthost.length > 0) {
+                    withTesthost.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+                    return withTesthost[0];
+                }
+                // Fallback to most recent
+                dlls.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+                return dlls[0];
+            }
+        }
+        return null;
+    }
+
+    private findDllsRecursive(dir: string, suffix: string, depth: number = 0): string[] {
+        if (depth > 4) { return []; }
+        const results: string[] = [];
+        // Skip reference assembly directories — they don't contain testhost
+        const excludedDirs = new Set(['ref', 'refint', 'refs']);
+        try {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                const fullPath = path.join(dir, entry.name);
+                if (entry.isDirectory()) {
+                    if (!excludedDirs.has(entry.name.toLowerCase())) {
+                        results.push(...this.findDllsRecursive(fullPath, suffix, depth + 1));
+                    }
+                } else if (entry.name.endsWith(suffix)) {
+                    results.push(fullPath);
+                }
+            }
+        } catch { /* permission errors, etc. */ }
+        return results;
     }
 }
