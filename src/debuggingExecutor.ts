@@ -557,6 +557,64 @@ export class DebuggingExecutor implements IDebuggingExecutor {
     }
 
     /**
+     * Returns true if the PDB at pdbPath is a Windows/native (MSF) PDB rather
+     * than a portable PDB. Portable PDBs start with magic 'BSJB'; native PDBs
+     * start with the "Microsoft C/C++ MSF" signature ('Micr'). A missing or
+     * unreadable PDB returns false (nothing to warn about here).
+     */
+    private isWindowsFormatPdb(pdbPath: string): boolean {
+        const fs = require('fs');
+        try {
+            if (!fs.existsSync(pdbPath)) { return false; }
+            const fd = fs.openSync(pdbPath, 'r');
+            const magic = Buffer.alloc(4);
+            fs.readSync(fd, magic, 0, 4, 0);
+            fs.closeSync(fd);
+            // Portable PDB → 'BSJB' (0x42 0x53 0x4A 0x42). Anything else that
+            // looks like the MSF header ('Micr') is a Windows/native PDB.
+            const isPortable = magic[0] === 0x42 && magic[1] === 0x53 && magic[2] === 0x4A && magic[3] === 0x42;
+            return !isPortable;
+        } catch {
+            return false;
+        }
+    }
+
+    /**
+     * If the test DLL's own PDB is a Windows/native PDB and no portable shadow
+     * was produced for it, vsdbg cannot load symbols and breakpoints will not
+     * bind. Emit a clear log line plus a user-facing warning explaining the
+     * cause and remediation.
+     */
+    private warnIfSymbolsUnavailable(testDllPath: string, portablePdbShadows: string[]): void {
+        try {
+            const path = require('path');
+            const pdbPath = testDllPath.replace(/\.dll$/i, '.pdb');
+            if (!this.isWindowsFormatPdb(pdbPath)) { return; }
+
+            // A Windows PDB was found. If conversion succeeded a shadow folder
+            // would have been produced; if none exists, symbols are unavailable.
+            if (portablePdbShadows.length > 0) { return; }
+
+            const converterFound = !!this.resolvePdb2PdbExe();
+            const reason = converterFound
+                ? 'the Pdb2Pdb conversion did not produce a portable PDB'
+                : 'Pdb2Pdb.exe was not found, so the Windows PDB could not be converted';
+
+            const msg = `[MSTest] Symbols unavailable: ${path.basename(testDllPath)} ships a Windows/native PDB and ${reason}. ` +
+                'VS Code\'s coreclr debugger only reads portable PDBs, so breakpoints will NOT bind and the test will run to completion. ' +
+                'Fix: place Pdb2Pdb.exe under <extension>/bin/, set DEBUGMCP_PDB2PDB_PATH to its full path, or rebuild the test project with a portable PDB (<DebugType>portable</DebugType>).';
+
+            logger.warn(msg);
+            void vscode.window.showWarningMessage(
+                `DebugMCP: Breakpoints won't bind for ${path.basename(testDllPath)} — its PDB is a Windows/native PDB and ${reason}. ` +
+                'Install Pdb2Pdb.exe (or set DEBUGMCP_PDB2PDB_PATH), or rebuild with <DebugType>portable</DebugType>.'
+            );
+        } catch (err) {
+            logger.info(`[MSTest] warnIfSymbolsUnavailable failed: ${err}`);
+        }
+    }
+
+    /**
      * Inspect the test DLL's PDB for embedded source paths and infer a
      * sourceFileMap that maps build-sandbox paths (e.g. F:\dbs\el\<hash>\sources\...)
      * to the live workspace path (e.g. C:\3SQuery\sources\...).
@@ -683,9 +741,16 @@ export class DebuggingExecutor implements IDebuggingExecutor {
         //     filter spec catches every row.
         //
         // Behavior:
-        //   * If the caller passes a dotted name (e.g. "Ns.Class.Method"), use
-        //     `FullyQualifiedName=<exact>` for strict backward compatibility.
-        //   * Otherwise use `FullyQualifiedName~<substring>`.
+        //   * Always use `FullyQualifiedName~<substring>` (substring match).
+        //     Exact equality (`=`) is intentionally avoided: callers commonly
+        //     pass a partial name like "MyClass.MyMethod" while the canonical
+        //     FullyQualifiedName includes the namespace
+        //     ("MyNamespace.MyClass.MyMethod"). An `=` filter would match zero
+        //     tests, vstest would exit after discovery without launching an
+        //     execution testhost, and the attach would fail with a confusing
+        //     "Timed out waiting for execution testhost" error. A substring
+        //     match works for both partial and fully-qualified names and for
+        //     every row of a data-driven test.
         //   * Empty filter omits the arg entirely (runs everything).
         //
         // Both `"` and `\` inside the filter value are escaped so that names
@@ -694,8 +759,7 @@ export class DebuggingExecutor implements IDebuggingExecutor {
             s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
         let filterArg = '';
         if (testFilter) {
-            const op = testFilter.includes('.') ? '=' : '~';
-            filterArg = `/TestCaseFilter:"FullyQualifiedName${op}${escapeFilterValue(testFilter)}"`;
+            filterArg = `/TestCaseFilter:"FullyQualifiedName~${escapeFilterValue(testFilter)}"`;
         }
 
         // We need to monitor a file for PIDs since VS Code terminal API doesn't expose stdout.
@@ -739,6 +803,28 @@ export class DebuggingExecutor implements IDebuggingExecutor {
             } catch { return false; }
         };
 
+        // Helper: detect from the captured vstest output whether discovery found
+        // no tests matching the filter, or whether the run failed outright.
+        // When the filter matches nothing, vstest prints a line like
+        // "No test matches the given testcase filter ..." and exits after the
+        // discovery testhost without ever launching an execution testhost —
+        // the exact scenario that otherwise surfaces as a generic timeout.
+        const readOutput = (): string => {
+            try {
+                return fs.existsSync(tempOutputFile)
+                    ? fs.readFileSync(tempOutputFile, 'utf8')
+                    : '';
+            } catch { return ''; }
+        };
+        const detectNoMatch = (): string | null => {
+            const out = readOutput();
+            if (/No test (?:is available|matches the given testcase filter)/i.test(out)) {
+                const m = out.match(/No test matches the given testcase filter[^\r\n]*/i);
+                return (m ? m[0].trim() : 'No test matched the given filter.');
+            }
+            return null;
+        };
+
         // Phase 1: Wait for the discovery testhost PID
         logger.info('[MSTest] Phase 1: Waiting for discovery testhost...');
         let discoveryPid: number | null = null;
@@ -754,65 +840,49 @@ export class DebuggingExecutor implements IDebuggingExecutor {
 
         if (discoveryPid === null) {
             terminal.dispose();
-            throw new Error('[MSTest] Timed out waiting for discovery testhost. Is vstest.console.exe on PATH?');
-        }
-        logger.info(`[MSTest] Discovery testhost PID: ${discoveryPid}`);
-
-        // Phase 2: Attach to discovery testhost using VS Code debug API to set
-        // Debugger.IsAttached = true. Then stop the session which detaches cleanly.
-        // The discovery testhost will complete test discovery and exit.
-        logger.info('[MSTest] Phase 2: Attaching to discovery testhost to release it...');
-        const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(workingDirectory));
-        const discoveryConfig: vscode.DebugConfiguration = {
-            type: 'coreclr',
-            request: 'attach',
-            name: 'DebugMCP MSTest Discovery (auto)',
-            processId: String(discoveryPid),
-            justMyCode: true,
-            suppressJITOptimizations: false,
-            logging: { moduleLoad: false }
-        };
-
-        // Save current breakpoints BEFORE attaching to discovery
-        const savedBreakpoints = vscode.debug.breakpoints.filter(
-            (bp): bp is vscode.SourceBreakpoint => bp instanceof vscode.SourceBreakpoint
-        ).map(bp => ({
-            uri: bp.location.uri,
-            line: bp.location.range.start.line,
-            enabled: bp.enabled,
-            condition: bp.condition,
-            hitCondition: bp.hitCondition,
-            logMessage: bp.logMessage
-        }));
-
-        const discoveryAttached = await vscode.debug.startDebugging(workspaceFolder, discoveryConfig);
-        if (discoveryAttached) {
-            // Wait for attach to register, then stop session to detach
-            await new Promise(r => setTimeout(r, 2000));
-            const discoverySession = vscode.debug.activeDebugSession;
-            if (discoverySession && discoverySession.configuration.name === 'DebugMCP MSTest Discovery (auto)') {
-                await vscode.debug.stopDebugging(discoverySession);
+            // No testhost ever announced itself. Distinguish "nothing matched"
+            // from "vstest never started" using the captured output.
+            const noMatch = detectNoMatch();
+            if (noMatch) {
+                throw new Error(
+                    `[MSTest] No tests matched filter "${testFilter}". ` +
+                    `vstest reported: ${noMatch} ` +
+                    `Check that the test name is correct and that the built test DLL ` +
+                    `(${testDllPath}) is up to date.`
+                );
             }
-            logger.info('[MSTest] Discovery testhost released.');
+            throw new Error('[MSTest] Timed out waiting for testhost. Is vstest.console.exe on PATH?');
         }
+        logger.info(`[MSTest] First testhost PID: ${discoveryPid}`);
 
-        // Wait for discovery to complete and execution testhost to spawn
-        await new Promise(r => setTimeout(r, 3000));
+        const workspaceFolder = vscode.workspace.getWorkspaceFolder(vscode.Uri.file(workingDirectory));
 
-        // Phase 3: Wait for the execution testhost PID. Some MSTest scenarios
-        // (notably data-driven tests using [ITestDataSource] / [DataTestMethod])
-        // run discovery + execution in the SAME testhost process — there is
-        // never a second PID. In that case we fall back to the discovery PID
-        // after a short wait, since the same process continues into execution
-        // and is still alive (it was just released by Phase 2's light attach).
-        logger.info('[MSTest] Phase 3: Waiting for execution testhost...');
+        // Phase 2: Determine the testhost topology BEFORE touching the first host.
+        //
+        // With VSTEST_HOST_DEBUG=1 against a built DLL, modern vstest (18.x)
+        // typically spawns a SINGLE testhost that does discovery AND execution
+        // and pauses at "Waiting for debugger attach...". Some scenarios use a
+        // separate discovery host followed by an execution host (two PIDs).
+        //
+        // CRITICAL: we must NOT attach+detach the first host before knowing
+        // whether it is the only one. Attaching satisfies its "Waiting for
+        // debugger attach" gate, so on detach it immediately runs the test to
+        // completion — and the user's breakpoints never bind. The previous
+        // implementation always released the first host, which is why a
+        // single-testhost run finished the test during "discovery release" and
+        // then timed out waiting for a (non-existent) second testhost.
+        //
+        // So: watch for a second distinct PID for a short window WITHOUT
+        // attaching. If one appears, it's a two-host run (release the discovery
+        // host, attach to the execution host). Otherwise it's a single-host run
+        // and we attach directly to the first host.
+        logger.info('[MSTest] Phase 2: Detecting testhost topology (single vs. discovery+execution)...');
         let executionPid: number | null = null;
-        const phase3Start = Date.now();
-        // Cap the wait for a separate execution testhost at 30s — empirically
-        // a second testhost spawns within a couple of seconds if vstest is
-        // going to spawn one at all. Anything longer means single-testhost.
-        const phase3MaxMs = Math.min(timeoutSeconds * 1000, 30_000);
-        while (Date.now() - phase3Start < phase3MaxMs) {
+        const topologyStart = Date.now();
+        // A second host, if any, spawns within a few seconds. Bound the wait so
+        // single-host runs (the common case) aren't penalized.
+        const topologyMaxMs = Math.min(timeoutSeconds * 1000, 8_000);
+        while (Date.now() - topologyStart < topologyMaxMs) {
             const pids = extractPids();
             if (pids.length >= 2) {
                 executionPid = pids[1]; // Second unique PID is the execution testhost
@@ -821,17 +891,59 @@ export class DebuggingExecutor implements IDebuggingExecutor {
             await new Promise(r => setTimeout(r, 500));
         }
 
-        if (executionPid === null) {
-            // Single-testhost case (e.g. data-driven MSTest). Verify the
-            // discovery testhost is still alive, then reuse its PID.
-            if (isProcessAlive(discoveryPid)) {
-                logger.info(`[MSTest] No separate execution testhost spawned within ${phase3MaxMs}ms; ` +
-                    `reusing discovery PID ${discoveryPid} as execution testhost (single-process MSTest run).`);
-                executionPid = discoveryPid;
-            } else {
-                terminal.dispose();
-                throw new Error('[MSTest] Timed out waiting for execution testhost (discovery PID also exited).');
+        if (executionPid !== null) {
+            // Two-testhost run: release the discovery host so it can finish and
+            // exit, then attach to the execution host below.
+            logger.info(`[MSTest] Two-testhost run detected (discovery=${discoveryPid}, execution=${executionPid}).`);
+            logger.info('[MSTest] Releasing discovery testhost...');
+            const discoveryConfig: vscode.DebugConfiguration = {
+                type: 'coreclr',
+                request: 'attach',
+                name: 'DebugMCP MSTest Discovery (auto)',
+                processId: String(discoveryPid),
+                justMyCode: true,
+                suppressJITOptimizations: false,
+                logging: { moduleLoad: false }
+            };
+            const discoveryAttached = await vscode.debug.startDebugging(workspaceFolder, discoveryConfig);
+            if (discoveryAttached) {
+                // Wait for attach to register, then stop session to detach
+                await new Promise(r => setTimeout(r, 2000));
+                const discoverySession = vscode.debug.activeDebugSession;
+                if (discoverySession && discoverySession.configuration.name === 'DebugMCP MSTest Discovery (auto)') {
+                    await vscode.debug.stopDebugging(discoverySession);
+                }
+                logger.info('[MSTest] Discovery testhost released.');
             }
+            // Give the execution host a moment to settle at its wait gate.
+            await new Promise(r => setTimeout(r, 1500));
+        } else {
+            // Single-testhost run: the first host IS the execution host and is
+            // paused at "Waiting for debugger attach...". Attach to it directly
+            // — do NOT release it first, or it would run to completion without
+            // binding breakpoints.
+            if (!isProcessAlive(discoveryPid)) {
+                // The host already exited before we could attach. Usually means
+                // the filter matched zero tests (vstest exits after discovery).
+                const noMatch = detectNoMatch();
+                terminal.dispose();
+                if (noMatch) {
+                    throw new Error(
+                        `[MSTest] No tests matched filter "${testFilter}". ` +
+                        `vstest reported: ${noMatch} ` +
+                        `Check that the test name is correct and that the built test DLL ` +
+                        `(${testDllPath}) is up to date.`
+                    );
+                }
+                throw new Error(
+                    `[MSTest] The testhost (PID ${discoveryPid}) exited before the debugger could attach. ` +
+                    `This usually means the filter "${testFilter}" matched no tests, the test DLL ` +
+                    `(${testDllPath}) is stale, or vstest failed during startup. ` +
+                    `Open the "MSTest Debug" terminal to see the full vstest output.`
+                );
+            }
+            logger.info(`[MSTest] Single-testhost run; attaching directly to PID ${discoveryPid}.`);
+            executionPid = discoveryPid;
         }
         logger.info(`[MSTest] Execution testhost PID: ${executionPid}`);
 
@@ -864,6 +976,14 @@ export class DebuggingExecutor implements IDebuggingExecutor {
         // per-file AssemblyLoadContexts — vsdbg won't find their PDBs unless
         // the matching subfolder is on the symbol search path).
         const portablePdbShadows = this.ensurePortablePdbs(testDllPath);
+
+        // Preflight: if the test DLL ships a Windows/native-format PDB and no
+        // portable shadow was produced (converter missing or conversion
+        // failed), vsdbg cannot load symbols — breakpoints will NOT bind and
+        // the test will silently run to completion. Surface a loud, actionable
+        // warning so the failure mode is obvious.
+        this.warnIfSymbolsUnavailable(testDllPath, portablePdbShadows);
+
         const symbolSearchPaths: string[] = [...portablePdbShadows, testDllDir];
 
         const executionConfig: vscode.DebugConfiguration = {
