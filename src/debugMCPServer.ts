@@ -26,9 +26,9 @@ export class DebugMCPServer {
     private initialized: boolean = false;
     private debuggingHandler: IDebuggingHandler;
 
-    constructor(port: number, timeoutInSeconds: number) {
+    constructor(port: number, timeoutInSeconds: number, extensionPath: string) {
         // Initialize the debugging components with dependency injection
-        const executor = new DebuggingExecutor();
+        const executor = new DebuggingExecutor(extensionPath);
         const configManager = new ConfigurationManager();
         this.debuggingHandler = new DebuggingHandler(executor, configManager, timeoutInSeconds);
         this.port = port;

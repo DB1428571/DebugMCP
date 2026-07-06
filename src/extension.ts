@@ -20,7 +20,7 @@ export async function activate(context: vscode.ExtensionContext) {
 
     // Start the HTTP server FIRST — before any other async work — so the MCP client
     // can connect as soon as possible after the extension host becomes ready.
-    mcpServer = new DebugMCPServer(serverPort, timeoutInSeconds);
+    mcpServer = new DebugMCPServer(serverPort, timeoutInSeconds, context.extensionPath);
     await mcpServer.initialize();
     const serverStartPromise = mcpServer.start();
 

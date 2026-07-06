@@ -72,6 +72,24 @@ DebugMCP follows systematic debugging practices for effective issue resolution:
 
 ## Installation
 
+### Prerequisites (PDB2PDB fork)
+
+This fork adds on-the-fly Windows→Portable PDB conversion so breakpoints bind in .NET
+test projects built with legacy Windows PDBs. That path is **Windows-only** and relies on
+tooling that must be present on the host machine — it is not bundled in the extension:
+
+- **Windows** — the PDB conversion tool (`Pdb2Pdb.exe`) is a .NET Framework tool.
+- **Visual Studio 2022** (or the Build Tools) — used to locate `vstest.console.exe`.
+- **.NET SDK** — to build and run the target test project.
+- **C# extension** (`ms-dotnettools.csharp`) — provides the `coreclr` debugger (`vsdbg`).
+  This is declared as an extension dependency, so VS Code prompts to install it automatically.
+
+On a fresh clone, running `npm install` provisions `Pdb2Pdb.exe` and its dependencies into
+`bin/` automatically (via `scripts/fetch-pdb2pdb.mjs`, which downloads the pinned
+`Microsoft.DiaSymReader.Pdb2Pdb` NuGet package). This requires network access at install
+time; if it is skipped (e.g. offline or `--ignore-scripts`), re-run it later with
+`npm run fetch-pdb2pdb`.
+
 ### Quick Install Options
 
 **Option 1: Direct Link** (Fastest)

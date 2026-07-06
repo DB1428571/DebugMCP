@@ -38,7 +38,9 @@
     "AI",
     "Programming Languages"
   ],
-  "extensionDependencies": [],
+  "extensionDependencies": [
+    "ms-dotnettools.csharp"
+  ],
   "repository": {
     "type": "git",
     "url": "https://github.com/microsoft/DebugMCP.git"
@@ -81,12 +83,14 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run compile",
+    "vscode:prepublish": "npm run fetch-pdb2pdb && npm run compile",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile && npm run lint",
     "lint": "eslint src",
-    "test": "vscode-test"
+    "test": "vscode-test",
+    "fetch-pdb2pdb": "node scripts/fetch-pdb2pdb.mjs",
+    "postinstall": "node scripts/fetch-pdb2pdb.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.26.0",

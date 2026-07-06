@@ -39,6 +39,13 @@ export interface IDebuggingExecutor {
 export class DebuggingExecutor implements IDebuggingExecutor {
 
     /**
+     * @param extensionPath Absolute path to this extension's install directory
+     *        (from `context.extensionPath`). Used to locate bundled tools such
+     *        as Pdb2Pdb.exe under `<extensionPath>/bin/`.
+     */
+    constructor(private readonly extensionPath: string) {}
+
+    /**
      * Start a debugging session
      */
     public async startDebugging(
@@ -389,8 +396,8 @@ export class DebuggingExecutor implements IDebuggingExecutor {
 
             const pdb2pdb = this.resolvePdb2PdbExe();
             if (!pdb2pdb) {
-                logger.info('[MSTest] Pdb2Pdb.exe not found; skipping Windows->portable PDB conversion. ' +
-                    'Set DEBUGMCP_PDB2PDB_PATH or place Pdb2Pdb.exe under <extension>/bin/.');
+                logger.info('[MSTest] Bundled Pdb2Pdb.exe not found under <extension>/bin/; ' +
+                    'skipping Windows->portable PDB conversion.');
                 return [];
             }
 
@@ -527,33 +534,15 @@ export class DebuggingExecutor implements IDebuggingExecutor {
     }
 
     /**
-     * Resolve the path to Pdb2Pdb.exe. Priority:
-     *   1. DEBUGMCP_PDB2PDB_PATH env var (absolute path).
-     *   2. <extension>/bin/Pdb2Pdb.exe (bundled).
-     *   3. Common NuGet cache locations.
+     * Resolve the path to Pdb2Pdb.exe, which is bundled with the extension
+     * under `<extensionPath>/bin/Pdb2Pdb.exe` and packaged into the VSIX.
      */
     private resolvePdb2PdbExe(): string | undefined {
         const path = require('path');
         const fs = require('fs');
 
-        const fromEnv = process.env.DEBUGMCP_PDB2PDB_PATH;
-        if (fromEnv && fs.existsSync(fromEnv)) {
-            return fromEnv;
-        }
-
-        // Walk up from this module dir looking for <extension>/bin/Pdb2Pdb.exe
-        try {
-            let cur = __dirname;
-            for (let i = 0; i < 5; i++) {
-                const candidate = path.join(cur, 'bin', 'Pdb2Pdb.exe');
-                if (fs.existsSync(candidate)) { return candidate; }
-                const parent = path.dirname(cur);
-                if (parent === cur) { break; }
-                cur = parent;
-            }
-        } catch { /* ignore */ }
-
-        return undefined;
+        const bundled = path.join(this.extensionPath, 'bin', 'Pdb2Pdb.exe');
+        return fs.existsSync(bundled) ? bundled : undefined;
     }
 
     /**
@@ -598,16 +587,16 @@ export class DebuggingExecutor implements IDebuggingExecutor {
             const converterFound = !!this.resolvePdb2PdbExe();
             const reason = converterFound
                 ? 'the Pdb2Pdb conversion did not produce a portable PDB'
-                : 'Pdb2Pdb.exe was not found, so the Windows PDB could not be converted';
+                : 'the bundled Pdb2Pdb.exe was not found, so the Windows PDB could not be converted';
 
             const msg = `[MSTest] Symbols unavailable: ${path.basename(testDllPath)} ships a Windows/native PDB and ${reason}. ` +
                 'VS Code\'s coreclr debugger only reads portable PDBs, so breakpoints will NOT bind and the test will run to completion. ' +
-                'Fix: place Pdb2Pdb.exe under <extension>/bin/, set DEBUGMCP_PDB2PDB_PATH to its full path, or rebuild the test project with a portable PDB (<DebugType>portable</DebugType>).';
+                'Fix: rebuild the test project with a portable PDB (<DebugType>portable</DebugType>).';
 
             logger.warn(msg);
             void vscode.window.showWarningMessage(
                 `DebugMCP: Breakpoints won't bind for ${path.basename(testDllPath)} — its PDB is a Windows/native PDB and ${reason}. ` +
-                'Install Pdb2Pdb.exe (or set DEBUGMCP_PDB2PDB_PATH), or rebuild with <DebugType>portable</DebugType>.'
+                'Rebuild with <DebugType>portable</DebugType>.'
             );
         } catch (err) {
             logger.info(`[MSTest] warnIfSymbolsUnavailable failed: ${err}`);
