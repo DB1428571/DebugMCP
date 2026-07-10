@@ -18,26 +18,26 @@ export async function activate(context: vscode.ExtensionContext) {
     const timeoutInSeconds = config.get<number>('timeoutInSeconds', 180);
     const serverPort = config.get<number>('serverPort', 3001);
 
+    // Start the HTTP server FIRST — before any other async work — so the MCP client
+    // can connect as soon as possible after the extension host becomes ready.
+    mcpServer = new DebugMCPServer(serverPort, timeoutInSeconds, context.extensionPath);
+    await mcpServer.initialize();
+    const serverStartPromise = mcpServer.start();
+
+    // Non-critical setup runs in parallel with the server binding
     logger.info(`Using timeoutInSeconds: ${timeoutInSeconds} seconds`);
     logger.info(`Using serverPort: ${serverPort}`);
 
-    // Initialize Agent Configuration Manager
     agentConfigManager = new AgentConfigurationManager(context, timeoutInSeconds, serverPort);
-
-    // Migrate existing SSE configurations to streamableHttp (for backward compatibility)
-    try {
-        await agentConfigManager.migrateExistingConfigurations();
-    } catch (error) {
+    agentConfigManager.migrateExistingConfigurations().catch((error: unknown) => {
         logger.error('Error migrating existing configurations', error);
-    }
+    });
 
     // Initialize MCP Server
     try {
         logger.info('Starting MCP server initialization...');
-        
-        mcpServer = new DebugMCPServer(serverPort, timeoutInSeconds);
-        await mcpServer.initialize();
-        await mcpServer.start();
+
+        await serverStartPromise;
         
         const endpoint = mcpServer.getEndpoint();
         logger.info(`DebugMCP server running at: ${endpoint}`);
